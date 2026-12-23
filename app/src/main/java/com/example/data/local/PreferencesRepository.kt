@@ -11,6 +11,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.core.model.AppPreferences
 import com.example.core.model.ThemePreference
+import com.example.core.model.TickSoundMode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -19,7 +20,9 @@ private val Context.sinfigDataStore: DataStore<Preferences> by preferencesDataSt
 class PreferencesRepository(private val context: Context) {
   private object Keys {
     val HAPTICS = booleanPreferencesKey("haptics_enabled")
-    val AUDIO_PING = booleanPreferencesKey("audio_ping_enabled")
+    val AUDIO_TICK = booleanPreferencesKey("audio_ping_enabled")
+    val TICK_MODE = stringPreferencesKey("tick_sound_mode")
+    val AUTO_RESET_TOWER = booleanPreferencesKey("auto_reset_on_tower")
     val SMOOTHING_ALPHA = floatPreferencesKey("smoothing_alpha")
     val TOLERANCE_DEG = floatPreferencesKey("tolerance_deg")
     val THEME = stringPreferencesKey("theme_preference")
@@ -31,9 +34,15 @@ class PreferencesRepository(private val context: Context) {
     val theme = runCatching { ThemePreference.valueOf(themeName) }
       .getOrDefault(ThemePreference.OLED_DARK)
 
+    val modeName = prefs[Keys.TICK_MODE] ?: TickSoundMode.TARGET_ALIGNMENT.name
+    val tickMode = runCatching { TickSoundMode.valueOf(modeName) }
+      .getOrDefault(TickSoundMode.TARGET_ALIGNMENT)
+
     AppPreferences(
       hapticsEnabled = prefs[Keys.HAPTICS] ?: true,
-      audioPingEnabled = prefs[Keys.AUDIO_PING] ?: false,
+      audioTickEnabled = prefs[Keys.AUDIO_TICK] ?: true,
+      tickSoundMode = tickMode,
+      autoResetOnTowerChange = prefs[Keys.AUTO_RESET_TOWER] ?: false,
       smoothingAlpha = (prefs[Keys.SMOOTHING_ALPHA] ?: 0.18f).coerceIn(0.08f, 0.36f),
       toleranceDeg = (prefs[Keys.TOLERANCE_DEG] ?: 12f).coerceIn(6f, 24f),
       themePreference = theme,
@@ -45,8 +54,16 @@ class PreferencesRepository(private val context: Context) {
     context.sinfigDataStore.edit { it[Keys.HAPTICS] = enabled }
   }
 
-  suspend fun setAudioPing(enabled: Boolean) {
-    context.sinfigDataStore.edit { it[Keys.AUDIO_PING] = enabled }
+  suspend fun setAudioTick(enabled: Boolean) {
+    context.sinfigDataStore.edit { it[Keys.AUDIO_TICK] = enabled }
+  }
+
+  suspend fun setTickSoundMode(mode: TickSoundMode) {
+    context.sinfigDataStore.edit { it[Keys.TICK_MODE] = mode.name }
+  }
+
+  suspend fun setAutoResetOnTowerChange(enabled: Boolean) {
+    context.sinfigDataStore.edit { it[Keys.AUTO_RESET_TOWER] = enabled }
   }
 
   suspend fun setSmoothingAlpha(alpha: Float) {

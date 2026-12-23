@@ -8,6 +8,8 @@ import android.hardware.SensorManager
 import android.hardware.display.DisplayManager
 import android.view.Display
 import android.view.Surface
+import com.example.core.logging.SinfigLogger
+import com.example.core.logging.TraceCategory
 import com.example.core.math.SignalMath
 import com.example.core.model.OrientationReading
 import com.example.core.model.SensorAccuracy
@@ -50,6 +52,7 @@ class OrientationTracker(private val context: Context) {
         useAccelMagFallback = true
       }
       else -> {
+        SinfigLogger.error(TraceCategory.SENSOR, "No compass/rotation sensor available")
         trySend(
           OrientationReading(
             accuracy = SensorAccuracy.UNRELIABLE,
@@ -61,6 +64,12 @@ class OrientationTracker(private val context: Context) {
         return@callbackFlow
       }
     }
+
+    SinfigLogger.info(
+      TraceCategory.SENSOR,
+      "Sensor fusion active",
+      "source=$sourceName, mag=${magnetometer != null}, accel=${accelerometer != null}",
+    )
 
     val rotationMatrix = FloatArray(9)
     val remappedMatrix = FloatArray(9)
@@ -76,6 +85,8 @@ class OrientationTracker(private val context: Context) {
     var smoothRoll = 0f
     var currentAccuracy = SensorAccuracy.MEDIUM
     var lastEmitMs = 0L
+    var lastLoggedUpright: Boolean? = null
+    var lastLoggedAccuracy: SensorAccuracy? = null
 
     fun mapAccuracy(raw: Int): SensorAccuracy = when (raw) {
       SensorManager.SENSOR_STATUS_ACCURACY_HIGH -> SensorAccuracy.HIGH
@@ -84,12 +95,17 @@ class OrientationTracker(private val context: Context) {
       else -> SensorAccuracy.UNRELIABLE
     }
 
-    fun emitFromMatrix(matrix: FloatArray, timestampNs: Long) {
+    fun emitFromMatrix(matrix: FloatArray) {
       val nowMs = System.currentTimeMillis()
-      // Throttle UI emissions to ~30 Hz for buttery smoothness without battery drain
       if (initialized && nowMs - lastEmitMs < 32L) return
 
       val rotation = displayManager?.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: Surface.ROTATION_0
+      val rotationDeg = when (rotation) {
+        Surface.ROTATION_90 -> 90
+        Surface.ROTATION_180 -> 180
+        Surface.ROTATION_270 -> 270
+        else -> 0
+      }
       val (axisX, axisY) = when (rotation) {
         Surface.ROTATION_90 -> SensorManager.AXIS_Y to SensorManager.AXIS_MINUS_X
         Surface.ROTATION_180 -> SensorManager.AXIS_MINUS_X to SensorManager.AXIS_MINUS_Y
@@ -97,19 +113,21 @@ class OrientationTracker(private val context: Context) {
         else -> SensorManager.AXIS_X to SensorManager.AXIS_Y
       }
 
-      // When user holds the phone upright (portrait vertical) pointing the top edge at a cell tower,
-      // tilt compensation keeps azimuth continuous and accurate without gimbal flip!
       val ok = SensorManager.remapCoordinateSystem(matrix, axisX, axisY, remappedMatrix)
       val sourceMatrix = if (ok) remappedMatrix else matrix
       SensorManager.getOrientation(sourceMatrix, orientationAngles)
 
       val rawAzimuth = SignalMath.normalizeAzimuth(Math.toDegrees(orientationAngles[0].toDouble()).toFloat())
-      // Pitch: 0° = flat face-up, +90° = vertical upright looking straight ahead, -90° = upside down
+      // Pitch (Z-axis elevation): 0° flat face-up, +90° vertical upright pointing ahead, -90° face-down
       val rawPitch = (-Math.toDegrees(orientationAngles[1].toDouble()).toFloat()).coerceIn(-90f, 90f)
       val rawRoll = Math.toDegrees(orientationAngles[2].toDouble()).toFloat().coerceIn(-180f, 180f)
 
-      // Compute upright-aware heading when tilted steeply (> 55°) by projecting camera-back axis onto horizon
-      val finalAzimuth = if (abs(rawPitch) > 55f) {
+      // Hysteresis around 52°/58° prevents jittery gimbal switching when holding near that angle
+      val useUpright = when (lastLoggedUpright) {
+        true -> abs(rawPitch) > 50f
+        else -> abs(rawPitch) > 56f
+      }
+      val finalAzimuth = if (useUpright) {
         val uprightMatrix = FloatArray(9)
         if (SensorManager.remapCoordinateSystem(
             sourceMatrix,
@@ -126,6 +144,15 @@ class OrientationTracker(private val context: Context) {
         }
       } else {
         rawAzimuth
+      }
+
+      if (lastLoggedUpright != useUpright) {
+        lastLoggedUpright = useUpright
+        SinfigLogger.info(
+          TraceCategory.SENSOR,
+          if (useUpright) "Z-axis upright remap ON" else "Z-axis planar remap ON",
+          "pitch=${rawPitch.toInt()}°, rot=${rotationDeg}°",
+        )
       }
 
       val alpha = smoothingAlpha
@@ -146,6 +173,8 @@ class OrientationTracker(private val context: Context) {
           azimuthDeg = smoothAzimuth,
           pitchDeg = smoothPitch,
           rollDeg = smoothRoll,
+          usedUprightRemap = useUpright,
+          displayRotationDeg = rotationDeg,
           accuracy = currentAccuracy,
           sensorSource = sourceName,
           timestampMs = nowMs,
@@ -157,12 +186,20 @@ class OrientationTracker(private val context: Context) {
     val listener = object : SensorEventListener {
       override fun onSensorChanged(event: SensorEvent) {
         if (event.accuracy != SensorManager.SENSOR_STATUS_NO_CONTACT) {
-          // Track lowest reported accuracy from magnetometer/rotation vector
           if (event.sensor.type == Sensor.TYPE_MAGNETIC_FIELD ||
             event.sensor.type == Sensor.TYPE_ROTATION_VECTOR ||
             event.sensor.type == Sensor.TYPE_GEOMAGNETIC_ROTATION_VECTOR
           ) {
-            currentAccuracy = mapAccuracy(event.accuracy)
+            val mapped = mapAccuracy(event.accuracy)
+            if (mapped != lastLoggedAccuracy) {
+              lastLoggedAccuracy = mapped
+              currentAccuracy = mapped
+              if (mapped == SensorAccuracy.LOW || mapped == SensorAccuracy.UNRELIABLE) {
+                SinfigLogger.warn(TraceCategory.SENSOR, "Compass accuracy dropped", "level=${mapped.label}")
+              } else {
+                SinfigLogger.info(TraceCategory.SENSOR, "Compass accuracy updated", "level=${mapped.label}")
+              }
+            }
           }
         }
 
@@ -171,20 +208,20 @@ class OrientationTracker(private val context: Context) {
           Sensor.TYPE_GEOMAGNETIC_ROTATION_VECTOR,
           -> {
             SensorManager.getRotationMatrixFromVector(rotationMatrix, event.values)
-            emitFromMatrix(rotationMatrix, event.timestamp)
+            emitFromMatrix(rotationMatrix)
           }
           Sensor.TYPE_ACCELEROMETER -> {
             System.arraycopy(event.values, 0, lastAccel, 0, 3)
             hasAccel = true
             if (hasMag && SensorManager.getRotationMatrix(rotationMatrix, null, lastAccel, lastMag)) {
-              emitFromMatrix(rotationMatrix, event.timestamp)
+              emitFromMatrix(rotationMatrix)
             }
           }
           Sensor.TYPE_MAGNETIC_FIELD -> {
             System.arraycopy(event.values, 0, lastMag, 0, 3)
             hasMag = true
             if (hasAccel && SensorManager.getRotationMatrix(rotationMatrix, null, lastAccel, lastMag)) {
-              emitFromMatrix(rotationMatrix, event.timestamp)
+              emitFromMatrix(rotationMatrix)
             }
           }
         }
@@ -203,7 +240,6 @@ class OrientationTracker(private val context: Context) {
     if (!useAccelMagFallback) {
       val primary = rotationVector ?: geoRotationVector
       sensorManager.registerListener(listener, primary, SensorManager.SENSOR_DELAY_GAME)
-      // Also listen to magnetometer accuracy updates if present
       magnetometer?.let {
         sensorManager.registerListener(listener, it, SensorManager.SENSOR_DELAY_NORMAL)
       }

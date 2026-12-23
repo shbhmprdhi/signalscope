@@ -7,8 +7,11 @@ import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
@@ -22,9 +25,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Bookmarks
 import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.Radar
+import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.rounded.Bookmarks
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Radar
+import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -50,12 +55,16 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.core.logging.TraceEntry
 import com.example.core.model.AppDestination
 import com.example.ui.components.CompassCalibrateSheet
+import com.example.ui.components.FindMyGuideOverlay
 import com.example.ui.components.SaveSpotDialog
 import com.example.ui.screens.AnalyzeScreen
 import com.example.ui.screens.FindScreen
+import com.example.ui.screens.LogsScreen
 import com.example.ui.screens.SpotsScreen
+import com.example.ui.viewmodel.SinfigUiState
 import com.example.ui.viewmodel.SinfigViewModel
 
 @Composable
@@ -64,6 +73,7 @@ fun SinfigApp(
   modifier: Modifier = Modifier,
 ) {
   val state by viewModel.uiState.collectAsStateWithLifecycle()
+  val traceLogs by viewModel.traceLogs.collectAsStateWithLifecycle()
   val context = LocalContext.current
   val lifecycleOwner = LocalLifecycleOwner.current
   val snackbarHostState = remember { SnackbarHostState() }
@@ -74,11 +84,17 @@ fun SinfigApp(
     viewModel.refreshPermissionsAndSims()
   }
 
-  // Refresh permission & dual-SIM state whenever user returns from system settings
   DisposableEffect(lifecycleOwner) {
     val observer = LifecycleEventObserver { _, event ->
-      if (event == Lifecycle.Event.ON_RESUME) {
-        viewModel.refreshPermissionsAndSims()
+      when (event) {
+        Lifecycle.Event.ON_RESUME -> {
+          viewModel.setAppForeground(true)
+          viewModel.refreshPermissionsAndSims()
+        }
+        Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
+          viewModel.setAppForeground(false)
+        }
+        else -> Unit
       }
     }
     lifecycleOwner.lifecycle.addObserver(observer)
@@ -87,7 +103,6 @@ fun SinfigApp(
     }
   }
 
-  // Surface transient user feedback via Snackbar
   LaunchedEffect(state.snackbarMessage) {
     state.snackbarMessage?.let { msg ->
       snackbarHostState.showSnackbar(msg)
@@ -95,8 +110,7 @@ fun SinfigApp(
     }
   }
 
-  // Proper back navigation for secondary tabs
-  if (state.currentDestination != AppDestination.FIND) {
+  if (state.currentDestination != AppDestination.FIND && !state.isGuidanceModeOpen) {
     BackHandler {
       viewModel.selectDestination(AppDestination.FIND)
     }
@@ -120,83 +134,100 @@ fun SinfigApp(
     context.startActivity(intent)
   }
 
-  BoxWithConstraints(modifier = modifier.fillMaxSize()) {
-    val isExpanded = maxWidth >= 600.dp
+  Box(modifier = modifier.fillMaxSize()) {
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+      val isExpanded = maxWidth >= 600.dp
 
-    if (isExpanded) {
-      Scaffold(
-        snackbarHost = { SnackbarHost(snackbarHostState) },
-        containerColor = MaterialTheme.colorScheme.background,
-        contentWindowInsets = WindowInsets.safeDrawing,
-      ) { innerPadding ->
-        Row(
-          modifier = Modifier
-            .fillMaxSize()
-            .padding(innerPadding),
-        ) {
-          NavigationRail(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-            modifier = Modifier.fillMaxHeight(),
+      if (isExpanded) {
+        Scaffold(
+          snackbarHost = { SnackbarHost(snackbarHostState) },
+          containerColor = MaterialTheme.colorScheme.background,
+          contentWindowInsets = WindowInsets.safeDrawing,
+        ) { innerPadding ->
+          Row(
+            modifier = Modifier
+              .fillMaxSize()
+              .padding(innerPadding),
           ) {
-            AppDestination.entries.forEach { dest ->
-              val selected = state.currentDestination == dest
-              NavigationRailItem(
-                selected = selected,
-                onClick = { viewModel.selectDestination(dest) },
-                icon = { DestinationIcon(dest = dest, selected = selected) },
-                label = { Text(stringResource(destinationLabelRes(dest))) },
-                modifier = Modifier.testTag("nav_${dest.name.lowercase()}"),
+            NavigationRail(
+              containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+              modifier = Modifier.fillMaxHeight(),
+            ) {
+              AppDestination.entries.forEach { dest ->
+                val selected = state.currentDestination == dest
+                NavigationRailItem(
+                  selected = selected,
+                  onClick = { viewModel.selectDestination(dest) },
+                  icon = { DestinationIcon(dest = dest, selected = selected) },
+                  label = { Text(stringResource(destinationLabelRes(dest))) },
+                  modifier = Modifier.testTag("nav_${dest.name.lowercase()}"),
+                )
+              }
+            }
+            Box(modifier = Modifier.weight(1f)) {
+              DestinationContent(
+                destination = state.currentDestination,
+                viewModel = viewModel,
+                state = state,
+                logs = traceLogs,
+                onRequestPermissions = requestSignalPermissions,
+                onOpenAppSettings = openAppSettings,
               )
             }
           }
-          Box(modifier = Modifier.weight(1f)) {
+        }
+      } else {
+        Scaffold(
+          snackbarHost = { SnackbarHost(snackbarHostState) },
+          containerColor = MaterialTheme.colorScheme.background,
+          contentWindowInsets = WindowInsets.safeDrawing,
+          bottomBar = {
+            NavigationBar(
+              containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+              modifier = Modifier.windowInsetsPadding(WindowInsets(0, 0, 0, 0)),
+            ) {
+              AppDestination.entries.forEach { dest ->
+                val selected = state.currentDestination == dest
+                NavigationBarItem(
+                  selected = selected,
+                  onClick = { viewModel.selectDestination(dest) },
+                  icon = { DestinationIcon(dest = dest, selected = selected) },
+                  label = { Text(stringResource(destinationLabelRes(dest))) },
+                  modifier = Modifier.testTag("nav_${dest.name.lowercase()}"),
+                )
+              }
+            }
+          },
+        ) { innerPadding ->
+          Box(
+            modifier = Modifier
+              .fillMaxSize()
+              .padding(innerPadding),
+          ) {
             DestinationContent(
               destination = state.currentDestination,
               viewModel = viewModel,
               state = state,
+              logs = traceLogs,
               onRequestPermissions = requestSignalPermissions,
               onOpenAppSettings = openAppSettings,
             )
           }
         }
       }
-    } else {
-      Scaffold(
-        snackbarHost = { SnackbarHost(snackbarHostState) },
-        containerColor = MaterialTheme.colorScheme.background,
-        contentWindowInsets = WindowInsets.safeDrawing,
-        bottomBar = {
-          NavigationBar(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-            modifier = Modifier.windowInsetsPadding(WindowInsets(0, 0, 0, 0)),
-          ) {
-            AppDestination.entries.forEach { dest ->
-              val selected = state.currentDestination == dest
-              NavigationBarItem(
-                selected = selected,
-                onClick = { viewModel.selectDestination(dest) },
-                icon = { DestinationIcon(dest = dest, selected = selected) },
-                label = { Text(stringResource(destinationLabelRes(dest))) },
-                modifier = Modifier.testTag("nav_${dest.name.lowercase()}"),
-              )
-            }
-          }
-        },
-      ) { innerPadding ->
-        Box(
-          modifier = Modifier
-            .fillMaxSize()
-            .padding(innerPadding),
-        ) {
-          DestinationContent(
-            destination = state.currentDestination,
-            viewModel = viewModel,
-            state = state,
-            onRequestPermissions = requestSignalPermissions,
-            onOpenAppSettings = openAppSettings,
-          )
-        }
-      }
+    }
+
+    // Full-screen Apple Find My Precision Guidance UI overlay
+    AnimatedVisibility(
+      visible = state.isGuidanceModeOpen,
+      enter = fadeIn(tween(240)),
+      exit = fadeOut(tween(200)),
+    ) {
+      FindMyGuideOverlay(
+        state = state,
+        onToggleAudio = viewModel::setAudioTick,
+        onClose = viewModel::closeGuidanceMode,
+      )
     }
   }
 
@@ -223,7 +254,8 @@ fun SinfigApp(
 private fun DestinationContent(
   destination: AppDestination,
   viewModel: SinfigViewModel,
-  state: com.example.ui.viewmodel.SinfigUiState,
+  state: SinfigUiState,
+  logs: List<TraceEntry>,
   onRequestPermissions: () -> Unit,
   onOpenAppSettings: () -> Unit,
 ) {
@@ -236,10 +268,11 @@ private fun DestinationContent(
       AppDestination.FIND -> FindScreen(
         state = state,
         onRequestPermissions = onRequestPermissions,
-        onLockBest = viewModel::lockBestTarget,
-        onUnlock = viewModel::unlockTarget,
+        onGuideToBest = viewModel::openGuideToBest,
         onSaveSpot = { viewModel.openSaveSpotDialog(true) },
         onResetScan = viewModel::resetScan,
+        onDismissTowerAlert = viewModel::dismissTowerAlert,
+        onToggleAudioTick = viewModel::setAudioTick,
         onOpenCalibrate = { viewModel.setShowCalibrateSheet(true) },
       )
       AppDestination.SIGNAL -> AnalyzeScreen(
@@ -255,10 +288,17 @@ private fun DestinationContent(
         onOpenCalibrate = { viewModel.setShowCalibrateSheet(true) },
         onOpenAppSettings = onOpenAppSettings,
         onToggleHaptics = viewModel::setHaptics,
-        onToggleAudio = viewModel::setAudioPing,
+        onToggleAudio = viewModel::setAudioTick,
+        onTickModeChange = viewModel::setTickSoundMode,
+        onToggleAutoResetTower = viewModel::setAutoResetOnTowerChange,
         onSmoothingChange = viewModel::setSmoothingAlpha,
         onToleranceChange = viewModel::setToleranceDeg,
         onThemeChange = viewModel::setTheme,
+      )
+      AppDestination.LOGS -> LogsScreen(
+        state = state,
+        logs = logs,
+        onClearLogs = viewModel::clearLogs,
       )
     }
   }
@@ -270,6 +310,7 @@ private fun DestinationIcon(dest: AppDestination, selected: Boolean) {
     AppDestination.FIND -> if (selected) Icons.Rounded.Radar else Icons.Outlined.Radar
     AppDestination.SIGNAL -> if (selected) Icons.Rounded.GraphicEq else Icons.Outlined.GraphicEq
     AppDestination.SPOTS -> if (selected) Icons.Rounded.Bookmarks else Icons.Outlined.Bookmarks
+    AppDestination.LOGS -> if (selected) Icons.Rounded.Terminal else Icons.Outlined.Terminal
   }
   Icon(
     imageVector = icon,
@@ -281,4 +322,5 @@ private fun destinationLabelRes(dest: AppDestination): Int = when (dest) {
   AppDestination.FIND -> R.string.nav_find
   AppDestination.SIGNAL -> R.string.nav_analyze
   AppDestination.SPOTS -> R.string.nav_spots
+  AppDestination.LOGS -> R.string.nav_logs
 }

@@ -23,21 +23,25 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.BookmarkAdd
+import androidx.compose.material.icons.rounded.CellTower
 import androidx.compose.material.icons.rounded.Explore
-import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.MyLocation
+import androidx.compose.material.icons.rounded.Navigation
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SignalCellularAlt
+import androidx.compose.material.icons.rounded.VolumeOff
+import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -69,17 +73,17 @@ import kotlin.math.roundToInt
 fun FindScreen(
   state: SinfigUiState,
   onRequestPermissions: () -> Unit,
-  onLockBest: () -> Unit,
-  onUnlock: () -> Unit,
+  onGuideToBest: () -> Unit,
   onSaveSpot: () -> Unit,
   onResetScan: () -> Unit,
+  onDismissTowerAlert: () -> Unit,
+  onToggleAudioTick: (Boolean) -> Unit,
   onOpenCalibrate: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
   val isDark = LocalIsDarkTheme.current
   val accent = if (isDark) SignalEmerald else SignalEmeraldLight
 
-  // Apple Find My atmospheric background bloom
   val glowColor by animateColorAsState(
     targetValue = when {
       state.isAlignedLocked -> accent.copy(alpha = if (isDark) 0.28f else 0.16f)
@@ -114,15 +118,15 @@ fun FindScreen(
         .padding(top = 12.dp, bottom = 24.dp),
       horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-      // Top floating network & compass status pill
+      // Top floating pill with network, compass accuracy, and quick satellite-finder sound toggle
       TopStatusPill(
         state = state,
+        onToggleAudioTick = onToggleAudioTick,
         onOpenCalibrate = onOpenCalibrate,
       )
 
-      Spacer(modifier = Modifier.height(14.dp))
+      Spacer(modifier = Modifier.height(12.dp))
 
-      // Permission card when location permission is missing (Android requires it for 5G CellInfoNr)
       if (!state.hasLocationPermission) {
         PermissionBannerCard(
           onGrantClick = onRequestPermissions,
@@ -130,7 +134,53 @@ fun FindScreen(
             .fillMaxWidth()
             .widthIn(max = 520.dp),
         )
-        Spacer(modifier = Modifier.height(16.dp))
+        Spacer(modifier = Modifier.height(14.dp))
+      } else if (state.towerChangedAlert != null) {
+        Surface(
+          shape = RoundedCornerShape(18.dp),
+          color = SignalAmber.copy(alpha = 0.16f),
+          modifier = Modifier
+            .fillMaxWidth()
+            .widthIn(max = 520.dp),
+        ) {
+          Row(
+            modifier = Modifier.padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.CellTower,
+              contentDescription = null,
+              tint = SignalAmber,
+              modifier = Modifier.size(18.dp),
+            )
+            Column(modifier = Modifier.weight(1f)) {
+              Text(
+                text = "New tower detected",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onBackground,
+              )
+              Text(
+                text = state.towerChangedAlert,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
+            TextButton(onClick = onDismissTowerAlert) {
+              Text("Keep")
+            }
+            Button(
+              onClick = onResetScan,
+              contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+              modifier = Modifier.testTag("tower_reset_button"),
+            ) {
+              Text("Reset")
+            }
+          }
+        }
+        Spacer(modifier = Modifier.height(10.dp))
       } else if (state.orientation.accuracy == SensorAccuracy.LOW ||
         state.orientation.accuracy == SensorAccuracy.UNRELIABLE
       ) {
@@ -163,40 +213,41 @@ fun FindScreen(
             )
           }
         }
-        Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.height(10.dp))
       }
 
-      // Dynamic guidance headline above radar
+      // Dynamic always-on auto-locked guidance headline
       GuidanceHeadline(state = state)
 
-      Spacer(modifier = Modifier.height(10.dp))
+      Spacer(modifier = Modifier.height(8.dp))
 
-      // Signature 360° Precision Radar Dome
+      // Signature 360° Precision Radar Dome (auto-tracks the highest 3D voxel automatically!)
       PrecisionRadarDome(
         orientation = state.orientation,
         signal = state.signal,
         sectors = state.sectors,
         target = state.activeTarget,
-        isLockedManually = state.lockedTarget != null,
+        isLockedManually = state.autoBestTarget != null,
         isAligned = state.isAlignedLocked,
         toleranceDeg = state.preferences.toleranceDeg,
       )
 
-      Spacer(modifier = Modifier.height(10.dp))
+      Spacer(modifier = Modifier.height(8.dp))
 
-      // 360° scan coverage indicator strip
+      // 360° planar + 3D voxel coverage indicator strip
       CoverageProgressBar(
         sampledSectors = state.sampledSectorCount,
         coverageFraction = state.scanCoverageFraction,
-        totalSamples = state.totalSamples,
+        voxelCount = state.sampledVoxelCount,
+        restoredFromDisk = state.restoredFromDisk,
         modifier = Modifier
           .fillMaxWidth()
           .widthIn(max = 420.dp),
       )
 
-      Spacer(modifier = Modifier.height(16.dp))
+      Spacer(modifier = Modifier.height(14.dp))
 
-      // Compact tabular telemetry strip (SINR / RSRQ / Quality / Heading & Tilt)
+      // Compact tabular telemetry strip (SINR / RSRQ / QUALITY / Z-AXIS TILT)
       TelemetryMetricsRow(
         state = state,
         modifier = Modifier
@@ -204,9 +255,8 @@ fun FindScreen(
           .widthIn(max = 520.dp),
       )
 
-      Spacer(modifier = Modifier.height(18.dp))
+      Spacer(modifier = Modifier.height(16.dp))
 
-      // Honest waiting note if no live modem signal is reported yet
       if (state.hasLocationPermission && !state.signal.hasLiveMetrics) {
         Surface(
           shape = RoundedCornerShape(18.dp),
@@ -235,35 +285,34 @@ fun FindScreen(
         Spacer(modifier = Modifier.height(14.dp))
       }
 
-      // Primary action row (Lock Best / Unlock, Save Spot, Reset Scan)
+      // Primary action row: Guide to Auto-Best (Find My UI), Save Spot, Reset Scan
       Row(
         modifier = Modifier
           .fillMaxWidth()
           .widthIn(max = 520.dp),
         horizontalArrangement = Arrangement.spacedBy(10.dp),
       ) {
-        val isLocked = state.lockedTarget != null
         Button(
-          onClick = if (isLocked) onUnlock else onLockBest,
+          onClick = onGuideToBest,
           shape = CircleShape,
           contentPadding = PaddingValues(vertical = 14.dp, horizontal = 18.dp),
           colors = ButtonDefaults.buttonColors(
-            containerColor = if (isLocked) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary,
-            contentColor = if (isLocked) MaterialTheme.colorScheme.onTertiary else MaterialTheme.colorScheme.onPrimary,
+            containerColor = MaterialTheme.colorScheme.primary,
+            contentColor = MaterialTheme.colorScheme.onPrimary,
           ),
           modifier = Modifier
-            .weight(1.3f)
+            .weight(1.4f)
             .height(52.dp)
-            .testTag(if (isLocked) "unlock_target_button" else "lock_best_button"),
+            .testTag("guide_to_best_button"),
         ) {
           Icon(
-            imageVector = if (isLocked) Icons.Rounded.LockOpen else Icons.Rounded.Lock,
+            imageVector = Icons.Rounded.Navigation,
             contentDescription = null,
             modifier = Modifier.size(18.dp),
           )
           Spacer(modifier = Modifier.width(8.dp))
           Text(
-            text = stringResource(if (isLocked) R.string.action_unlock else R.string.action_lock_best),
+            text = stringResource(R.string.action_guide_to_best),
             style = MaterialTheme.typography.labelLarge,
             maxLines = 1,
           )
@@ -274,7 +323,7 @@ fun FindScreen(
           shape = CircleShape,
           contentPadding = PaddingValues(vertical = 14.dp, horizontal = 14.dp),
           modifier = Modifier
-            .weight(1f)
+            .weight(0.95f)
             .height(52.dp)
             .testTag("save_spot_button"),
         ) {
@@ -313,6 +362,7 @@ fun FindScreen(
 @Composable
 private fun TopStatusPill(
   state: SinfigUiState,
+  onToggleAudioTick: (Boolean) -> Unit,
   onOpenCalibrate: () -> Unit,
 ) {
   val isDark = LocalIsDarkTheme.current
@@ -331,7 +381,7 @@ private fun TopStatusPill(
       .widthIn(max = 520.dp),
   ) {
     Row(
-      modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+      modifier = Modifier.padding(start = 14.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
       verticalAlignment = Alignment.CenterVertically,
       horizontalArrangement = Arrangement.SpaceBetween,
     ) {
@@ -365,32 +415,47 @@ private fun TopStatusPill(
         )
       }
 
-      Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-        modifier = Modifier
-          .clip(CircleShape)
-          .clickable(onClick = onOpenCalibrate)
-          .padding(horizontal = 8.dp, vertical = 4.dp)
-          .testTag("compass_accuracy_chip"),
-      ) {
-        Box(
+      Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(5.dp),
           modifier = Modifier
-            .size(8.dp)
             .clip(CircleShape)
-            .background(accuracyColor),
-        )
-        Icon(
-          imageVector = Icons.Rounded.Explore,
-          contentDescription = "Compass accuracy",
-          tint = MaterialTheme.colorScheme.onSurfaceVariant,
-          modifier = Modifier.size(15.dp),
-        )
-        Text(
-          text = state.orientation.accuracy.label,
-          style = MaterialTheme.typography.labelSmall,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+            .clickable(onClick = onOpenCalibrate)
+            .padding(horizontal = 8.dp, vertical = 6.dp)
+            .testTag("compass_accuracy_chip"),
+        ) {
+          Box(
+            modifier = Modifier
+              .size(7.dp)
+              .clip(CircleShape)
+              .background(accuracyColor),
+          )
+          Icon(
+            imageVector = Icons.Rounded.Explore,
+            contentDescription = "Compass accuracy",
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(15.dp),
+          )
+          Text(
+            text = state.orientation.accuracy.label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        }
+
+        IconButton(
+          onClick = { onToggleAudioTick(!state.preferences.audioTickEnabled) },
+          modifier = Modifier.testTag("find_audio_toggle"),
+        ) {
+          Icon(
+            imageVector = if (state.preferences.audioTickEnabled) Icons.Rounded.VolumeUp else Icons.Rounded.VolumeOff,
+            contentDescription = "Toggle satellite finder tick sound",
+            tint = if (state.preferences.audioTickEnabled) MaterialTheme.colorScheme.primary
+            else MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(20.dp),
+          )
+        }
       }
     }
   }
@@ -406,34 +471,22 @@ private fun GuidanceHeadline(state: SinfigUiState) {
 
   when {
     state.isAlignedLocked && target != null -> {
-      title = "Peak direction locked"
-      subtitle = "Hold steady at ${target.azimuthDeg.roundToInt()}° ${SignalMath.cardinalLabel(target.azimuthDeg)} · Tilt ${target.pitchDeg.roundToInt()}°"
+      title = "On strongest 3D peak"
+      subtitle = "Auto-tracking · ${target.azimuthDeg.roundToInt()}° ${SignalMath.cardinalLabel(target.azimuthDeg)} · Tilt ${target.pitchDeg.roundToInt()}°"
     }
-    target != null && state.lockedTarget != null -> {
+    target != null -> {
       val azDiff = SignalMath.shortestAngleDelta(state.orientation.azimuthDeg, target.azimuthDeg)
       val tiltHint = when {
-        pitchDiff > 10f -> " & tilt up ${pitchDiff.roundToInt()}°"
-        pitchDiff < -10f -> " & tilt down ${abs(pitchDiff).roundToInt()}°"
-        else -> " · angle matched"
+        pitchDiff > 10f -> " · Tilt up ${pitchDiff.roundToInt()}°"
+        pitchDiff < -10f -> " · Tilt down ${abs(pitchDiff).roundToInt()}°"
+        else -> " · Z-angle matched"
       }
-      title = if (abs(azDiff) <= state.preferences.toleranceDeg) {
-        "Almost there"
-      } else {
-        "Guiding to ${target.label}"
-      }
-      subtitle = if (abs(azDiff) <= state.preferences.toleranceDeg) {
-        "Adjust angle${tiltHint.removePrefix(" &").replaceFirstChar { it.uppercase() }}"
-      } else {
-        "Rotate ${if (azDiff > 0) "right" else "left"} ${abs(azDiff).roundToInt()}°$tiltHint"
-      }
-    }
-    state.sampledSectorCount >= 12 && target != null -> {
-      title = "Best peak at ${target.azimuthDeg.roundToInt()}° ${SignalMath.cardinalLabel(target.azimuthDeg)}"
-      subtitle = "Tap Lock Best to guide right to ${target.referenceRsrpDbm ?: "—"} dBm"
+      title = "Best: ${target.azimuthDeg.roundToInt()}° ${SignalMath.cardinalLabel(target.azimuthDeg)} (${target.referenceRsrpDbm ?: "—"} dBm)"
+      subtitle = "Auto-recalibrating · Turn ${if (azDiff > 0) "R" else "L"} ${abs(azDiff).roundToInt()}°$tiltHint"
     }
     else -> {
-      title = "Sweep 360° slowly"
-      subtitle = "Tilt slightly too — Sinfig maps both direction & angle"
+      title = "Sweep 360° & tilt"
+      subtitle = "Sinfig auto-locks the highest 3D signal automatically"
     }
   }
 
@@ -462,7 +515,8 @@ private fun GuidanceHeadline(state: SinfigUiState) {
 private fun CoverageProgressBar(
   sampledSectors: Int,
   coverageFraction: Float,
-  totalSamples: Int,
+  voxelCount: Int,
+  restoredFromDisk: Boolean,
   modifier: Modifier = Modifier,
 ) {
   Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(5.dp)) {
@@ -471,12 +525,15 @@ private fun CoverageProgressBar(
       horizontalArrangement = Arrangement.SpaceBetween,
     ) {
       Text(
-        text = "360° COVERAGE · ${(coverageFraction * 100).roundToInt()}%",
+        text = buildString {
+          append("360° · ${(coverageFraction * 100).roundToInt()}%")
+          if (restoredFromDisk) append(" · SAVED")
+        },
         style = MaterialTheme.typography.labelSmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
       )
       Text(
-        text = "$sampledSectors/${SignalMath.SECTOR_COUNT} sectors · $totalSamples reads",
+        text = "$sampledSectors/${SignalMath.SECTOR_COUNT} planar · $voxelCount 3D cells",
         style = MaterialTheme.typography.labelSmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
       )
@@ -521,9 +578,9 @@ private fun TelemetryMetricsRow(
       modifier = Modifier.weight(1f),
     )
     MetricTile(
-      label = "TILT",
+      label = "Z-TILT",
       value = "${state.orientation.pitchDeg.roundToInt()}°",
-      unit = SignalMath.cardinalLabel(state.orientation.azimuthDeg),
+      unit = SignalMath.elevationLabel(state.orientation.pitchDeg),
       modifier = Modifier.weight(1f),
     )
   }
@@ -543,7 +600,7 @@ private fun MetricTile(
     modifier = modifier,
   ) {
     Column(
-      modifier = Modifier.padding(horizontal = 10.dp, vertical = 12.dp),
+      modifier = Modifier.padding(horizontal = 8.dp, vertical = 12.dp),
       horizontalAlignment = Alignment.CenterHorizontally,
     ) {
       Text(
@@ -564,6 +621,7 @@ private fun MetricTile(
         style = MaterialTheme.typography.labelSmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
         maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
       )
     }
   }

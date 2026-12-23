@@ -68,6 +68,12 @@ class ThroughputProbe {
       val downloadSec = ((endNs - firstByteNs).coerceAtLeast(1_000_000L)) / 1_000_000_000.0
       val mbps = ((totalBytes * 8.0) / downloadSec / 1_000_000.0).toFloat()
 
+      com.example.core.logging.SinfigLogger.info(
+        com.example.core.logging.TraceCategory.PROBE,
+        "Speed probe finished",
+        "mbps=${"%.1f".format(mbps)}, ttfb=${ttfbMs}ms, az=${azimuthDeg.toInt()}°, pitch=${pitchDeg.toInt()}°, rsrp=${rsrpDbm ?: "—"}",
+      )
+
       SpeedProbeResult(
         isRunning = false,
         latencyMs = ttfbMs,
@@ -80,9 +86,15 @@ class ThroughputProbe {
         completedAtMs = System.currentTimeMillis(),
       )
     } catch (e: Exception) {
+      val msg = e.localizedMessage?.take(80) ?: "Network unavailable"
+      com.example.core.logging.SinfigLogger.error(
+        com.example.core.logging.TraceCategory.PROBE,
+        "Speed probe failed",
+        msg,
+      )
       SpeedProbeResult(
         isRunning = false,
-        errorMessage = e.localizedMessage?.take(80) ?: "Network unavailable",
+        errorMessage = msg,
         azimuthAtTest = azimuthDeg,
         pitchAtTest = pitchDeg,
         rsrpAtTest = rsrpDbm,

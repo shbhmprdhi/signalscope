@@ -3,38 +3,46 @@ package com.example.ui.viewmodel
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.core.logging.SinfigLogger
+import com.example.core.logging.TraceCategory
+import com.example.core.logging.TraceEntry
 import com.example.core.math.SignalMath
 import com.example.core.model.AppDestination
 import com.example.core.model.AppPreferences
 import com.example.core.model.LockTarget
 import com.example.core.model.OrientationReading
 import com.example.core.model.SavedSpot
+import com.example.core.model.ScanSessionMeta
 import com.example.core.model.SectorBin
 import com.example.core.model.SignalHistoryPoint
 import com.example.core.model.SignalReading
 import com.example.core.model.SimSubscriptionInfo
 import com.example.core.model.SpeedProbeResult
 import com.example.core.model.ThemePreference
+import com.example.core.model.TickSoundMode
+import com.example.core.model.VoxelBin
 import com.example.data.feedback.LockFeedbackManager
 import com.example.data.local.PreferencesRepository
+import com.example.data.local.ScanCacheRepository
 import com.example.data.local.SinfigDatabase
 import com.example.data.local.SpotRepository
 import com.example.data.network.ThroughputProbe
 import com.example.data.sensor.OrientationTracker
 import com.example.data.telephony.CellularSignalMonitor
-import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 data class SinfigUiState(
   val currentDestination: AppDestination = AppDestination.FIND,
@@ -44,46 +52,61 @@ data class SinfigUiState(
   val activeSubId: Int? = null,
   val orientation: OrientationReading = OrientationReading(),
   val signal: SignalReading = SignalReading(),
+  val voxels: Map<Int, VoxelBin> = emptyMap(),
   val sectors: List<SectorBin> = SignalMath.emptySectors(),
   val history: List<SignalHistoryPoint> = emptyList(),
-  val autoPeakTarget: LockTarget? = null,
-  val lockedTarget: LockTarget? = null,
+  val autoBestTarget: LockTarget? = null,
+  val spotGuideTarget: LockTarget? = null,
+  val isGuidanceModeOpen: Boolean = false,
   val isAlignedLocked: Boolean = false,
   val alignmentScore: Float = 0f,
   val totalSamples: Int = 0,
   val sampledSectorCount: Int = 0,
+  val sampledVoxelCount: Int = 0,
   val lastModemAgeMs: Long = 0L,
+  val restoredFromDisk: Boolean = false,
+  val towerChangedAlert: String? = null,
+  val lastMeta: ScanSessionMeta = ScanSessionMeta(),
   val probeResult: SpeedProbeResult = SpeedProbeResult(),
   val savedSpots: List<SavedSpot> = emptyList(),
   val preferences: AppPreferences = AppPreferences(),
   val showCalibrateSheet: Boolean = false,
   val showSaveSpotDialog: Boolean = false,
+  val isAppForeground: Boolean = true,
   val snackbarMessage: String? = null,
 ) {
-  /** Active guidance target: manual lock takes priority, otherwise auto-detected peak. */
-  val activeTarget: LockTarget? get() = lockedTarget ?: autoPeakTarget
+  /** Active target: Saved spot when explicitly guiding to one, otherwise always-on auto-locked 3D best. */
+  val activeTarget: LockTarget? get() = spotGuideTarget ?: autoBestTarget
 
   val scanCoverageFraction: Float
     get() = sampledSectorCount.toFloat() / SignalMath.SECTOR_COUNT.toFloat()
+
+  val sphere3dCoverageFraction: Float
+    get() = sampledVoxelCount.toFloat() / SignalMath.TOTAL_VOXELS.toFloat()
 }
 
-@OptIn(ExperimentalCoroutinesApi::class)
 class SinfigViewModel(application: Application) : AndroidViewModel(application) {
+  private val db = SinfigDatabase.getInstance(application)
   private val orientationTracker = OrientationTracker(application)
   private val signalMonitor = CellularSignalMonitor(application)
   private val feedbackManager = LockFeedbackManager(application)
   private val throughputProbe = ThroughputProbe()
   private val prefsRepo = PreferencesRepository(application)
-  private val spotRepo = SpotRepository(SinfigDatabase.getInstance(application).savedSpotDao())
+  private val spotRepo = SpotRepository(db.savedSpotDao())
+  private val scanCacheRepo = ScanCacheRepository(db.scanCacheDao())
 
   private val _uiState = MutableStateFlow(SinfigUiState())
   val uiState: StateFlow<SinfigUiState> = _uiState.asStateFlow()
 
+  val traceLogs: StateFlow<List<TraceEntry>> = SinfigLogger.entries
+
   private val _subTrigger = MutableStateFlow<Pair<Int?, Int>>(null to 0)
   private var sensorJob: Job? = null
   private var signalJob: Job? = null
+  private var saveJob: Job? = null
+  private var tickLoopJob: Job? = null
   private var lastSectorIdx = -1
-  private var wasAlignedLocked = false
+  private var dirtySave = false
 
   val preferencesFlow: StateFlow<AppPreferences> = prefsRepo.preferences.stateIn(
     scope = viewModelScope,
@@ -92,6 +115,8 @@ class SinfigViewModel(application: Application) : AndroidViewModel(application) 
   )
 
   init {
+    SinfigLogger.info(TraceCategory.SYSTEM, "Sinfig session started")
+    restorePreviousScan()
     refreshPermissionsAndSims()
 
     viewModelScope.launch {
@@ -120,7 +145,71 @@ class SinfigViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     startOrientationStream()
+    startSatelliteTickLoop()
     restartSignalStream(null)
+  }
+
+  private fun restorePreviousScan() {
+    viewModelScope.launch {
+      val cachedVoxels = scanCacheRepo.loadVoxels()
+      val cachedMeta = scanCacheRepo.loadMeta() ?: ScanSessionMeta()
+      if (cachedVoxels.isNotEmpty()) {
+        val sectors = SignalMath.projectVoxelsToSectors(cachedVoxels)
+        val peak = SignalMath.findBestPeakFromVoxels(cachedVoxels)
+        val totalSamples = cachedVoxels.values.sumOf { it.sampleCount }
+        _uiState.update { state ->
+          state.copy(
+            voxels = cachedVoxels,
+            sectors = sectors,
+            autoBestTarget = peak,
+            sampledSectorCount = sectors.count { it.isSampled },
+            sampledVoxelCount = cachedVoxels.size,
+            totalSamples = totalSamples,
+            lastMeta = cachedMeta,
+            restoredFromDisk = true,
+          )
+        }
+        SinfigLogger.info(
+          TraceCategory.STORAGE,
+          "Restored previous 3D scan",
+          "voxels=${cachedVoxels.size}, samples=$totalSamples, peak=${peak?.azimuthDeg?.roundToInt() ?: "—"}°/${peak?.pitchDeg?.roundToInt() ?: "—"}°",
+        )
+      } else {
+        SinfigLogger.info(TraceCategory.STORAGE, "No cached scan found — starting fresh")
+      }
+    }
+  }
+
+  private fun scheduleAutoSave() {
+    dirtySave = true
+    if (saveJob?.isActive == true) return
+    saveJob = viewModelScope.launch {
+      delay(1200L)
+      if (!dirtySave) return@launch
+      dirtySave = false
+      val snapshot = _uiState.value
+      try {
+        scanCacheRepo.saveSnapshot(snapshot.voxels.values, snapshot.lastMeta)
+        SinfigLogger.info(
+          TraceCategory.STORAGE,
+          "Auto-saved 3D scan",
+          "voxels=${snapshot.voxels.size}, samples=${snapshot.totalSamples}",
+        )
+      } catch (e: Exception) {
+        SinfigLogger.error(TraceCategory.STORAGE, "Auto-save failed", e.message.orEmpty())
+      }
+    }
+  }
+
+  fun setAppForeground(foreground: Boolean) {
+    _uiState.update { it.copy(isAppForeground = foreground) }
+    if (!foreground && dirtySave) {
+      val snapshot = _uiState.value
+      viewModelScope.launch {
+        runCatching { scanCacheRepo.saveSnapshot(snapshot.voxels.values, snapshot.lastMeta) }
+      }
+      dirtySave = false
+    }
   }
 
   fun refreshPermissionsAndSims() {
@@ -169,15 +258,10 @@ class SinfigViewModel(application: Application) : AndroidViewModel(application) 
           azDiff <= tolerance && pitchDiff <= (tolerance + 10f)
         } else false
 
-        if (isAlignedNow && !wasAlignedLocked && state.lockedTarget != null) {
-          feedbackManager.pulseLockAcquired(
-            haptics = state.preferences.hapticsEnabled,
-            audio = state.preferences.audioPingEnabled,
-          )
-        } else if (crossedSector && state.lockedTarget == null && state.signal.hasLiveMetrics) {
+        if (crossedSector && !state.isGuidanceModeOpen && !state.preferences.audioTickEnabled) {
+          // Subtle compass tick feedback when silent mode is active
           feedbackManager.pulseSectorTick(state.preferences.hapticsEnabled)
         }
-        wasAlignedLocked = isAlignedNow
 
         val modemAge = if (state.signal.timestampMs > 0L) {
           (System.currentTimeMillis() - state.signal.timestampMs).coerceAtLeast(0L)
@@ -195,22 +279,110 @@ class SinfigViewModel(application: Application) : AndroidViewModel(application) 
     }
   }
 
+  /**
+   * Dedicated Satellite-Finder Tick-Tick Audio & Haptic pulse loop.
+   * Dynamically speeds up cadence & raises tone pitch as proximity to peak rises!
+   */
+  private fun startSatelliteTickLoop() {
+    tickLoopJob?.cancel()
+    tickLoopJob = viewModelScope.launch {
+      while (isActive) {
+        val state = _uiState.value
+        val wantAudio = state.preferences.audioTickEnabled
+        val wantHaptics = state.preferences.hapticsEnabled
+        val active = state.isAppForeground && state.signal.hasLiveMetrics && (wantAudio || wantHaptics)
+
+        if (!active) {
+          delay(250L)
+          continue
+        }
+
+        val mode = if (state.isGuidanceModeOpen) TickSoundMode.TARGET_ALIGNMENT
+        else state.preferences.tickSoundMode
+
+        val proximity = when (mode) {
+          TickSoundMode.TARGET_ALIGNMENT -> {
+            if (state.activeTarget != null && state.orientation.hasValidReading) {
+              state.alignmentScore
+            } else {
+              (state.signal.qualityScore / 100f).coerceIn(0f, 1f)
+            }
+          }
+          TickSoundMode.LIVE_SIGNAL -> (state.signal.qualityScore / 100f).coerceIn(0f, 1f)
+        }
+
+        val isLocked = mode == TickSoundMode.TARGET_ALIGNMENT && state.isAlignedLocked
+        // When NOT in guidance mode and user only wants soft ticks, don't annoy with silence if totally dead
+        if (state.isGuidanceModeOpen || wantAudio || (wantHaptics && proximity >= 0.4f)) {
+          feedbackManager.playFinderTick(
+            proximity = proximity,
+            isPeakLock = isLocked,
+            playAudio = wantAudio,
+            playHaptics = wantHaptics,
+          )
+        }
+        delay(feedbackManager.intervalForProximity(proximity, isLocked))
+      }
+    }
+  }
+
   private fun restartSignalStream(subscriptionId: Int?) {
     signalJob?.cancel()
     signalJob = viewModelScope.launch {
       signalMonitor.observeSignal(subscriptionId).collect { reading ->
+        var upgradedPeak: LockTarget? = null
+        var previousPeak: LockTarget? = null
+        var towerChangedDetected = false
+        var towerAlertText: String? = null
+
         _uiState.update { state ->
           val orientation = state.orientation
+
+          // Detect cell tower / location change by TAC or primary Cell ID (when both are known)
+          val prevMeta = state.lastMeta
+          val newTac = reading.tac
+          val newCell = reading.cellId
+          if (reading.hasLiveMetrics && prevMeta.lastUpdatedMs > 0L) {
+            val tacChanged = newTac != null && prevMeta.lastTac != null && newTac != prevMeta.lastTac
+            val cellChanged = newCell != null && prevMeta.lastCellId != null && newCell != prevMeta.lastCellId
+            if (tacChanged || cellChanged) {
+              towerChangedDetected = true
+              towerAlertText = if (tacChanged) {
+                "Location TAC changed (${prevMeta.lastTac} → $newTac)"
+              } else {
+                "Serving cell changed (${prevMeta.lastCellId} → $newCell)"
+              }
+            }
+          }
+
+          val shouldAutoReset = towerChangedDetected && state.preferences.autoResetOnTowerChange
+          val baseVoxels = if (shouldAutoReset) emptyMap() else state.voxels
+          val baseSectors = if (shouldAutoReset) SignalMath.emptySectors() else state.sectors
+          val baseHistory = if (shouldAutoReset) emptyList() else state.history
+          val baseSamples = if (shouldAutoReset) 0 else state.totalSamples
+
+          val updatedVoxels = if (orientation.hasValidReading && reading.hasLiveMetrics) {
+            SignalMath.recordIntoVoxel(
+              voxels = baseVoxels,
+              azimuthDeg = orientation.azimuthDeg,
+              pitchDeg = orientation.pitchDeg,
+              rollDeg = orientation.rollDeg,
+              reading = reading,
+            ).first
+          } else {
+            baseVoxels
+          }
+
           val updatedSectors = if (orientation.hasValidReading && reading.hasLiveMetrics) {
             SignalMath.recordIntoSector(
-              sectors = state.sectors,
+              sectors = baseSectors,
               azimuthDeg = orientation.azimuthDeg,
               pitchDeg = orientation.pitchDeg,
               rollDeg = orientation.rollDeg,
               reading = reading,
             )
           } else {
-            state.sectors
+            baseSectors
           }
 
           val newHistory = if (reading.hasLiveMetrics) {
@@ -221,25 +393,87 @@ class SinfigViewModel(application: Application) : AndroidViewModel(application) 
               sinrDb = reading.sinrDb,
               score = reading.qualityScore,
               azimuthDeg = orientation.azimuthDeg,
+              pitchDeg = orientation.pitchDeg,
             )
-            (state.history + point).takeLast(60)
+            (baseHistory + point).takeLast(60)
           } else {
-            state.history
+            baseHistory
           }
 
-          val peak = SignalMath.findBestPeakTarget(updatedSectors)
-          val sampledCount = updatedSectors.count { it.isSampled }
-          val totalSamples = if (reading.hasLiveMetrics) state.totalSamples + 1 else state.totalSamples
+          // ALWAYS auto-lock and continuously recalibrate whenever a better 3D direction+tilt is found!
+          val candidatePeak = SignalMath.findBestPeakFromVoxels(updatedVoxels)
+            ?: SignalMath.findBestPeakTarget(updatedSectors)
+
+          val prevAuto = if (shouldAutoReset) null else state.autoBestTarget
+          val nextAuto = if (SignalMath.shouldUpgradeAutoPeak(prevAuto, candidatePeak)) {
+            if (prevAuto != null && candidatePeak != null) {
+              val movedAz = abs(SignalMath.shortestAngleDelta(prevAuto.azimuthDeg, candidatePeak.azimuthDeg))
+              val movedEl = abs(prevAuto.pitchDeg - candidatePeak.pitchDeg)
+              if (movedAz > 12f || movedEl > 16f) {
+                previousPeak = prevAuto
+                upgradedPeak = candidatePeak
+              }
+            }
+            candidatePeak
+          } else {
+            prevAuto
+          }
+
+          val updatedMeta = if (reading.hasLiveMetrics) {
+            ScanSessionMeta(
+              lastCellId = newCell ?: prevMeta.lastCellId,
+              lastTac = newTac ?: prevMeta.lastTac,
+              lastPci = reading.pci ?: prevMeta.lastPci,
+              lastOperator = reading.operatorName.ifBlank { prevMeta.lastOperator },
+              lastUpdatedMs = reading.timestampMs,
+            )
+          } else prevMeta
+
+          val nextAlert = when {
+            shouldAutoReset -> null
+            towerChangedDetected -> towerAlertText
+            else -> state.towerChangedAlert
+          }
 
           state.copy(
             signal = reading,
+            voxels = updatedVoxels,
             sectors = updatedSectors,
             history = newHistory,
-            autoPeakTarget = peak,
-            sampledSectorCount = sampledCount,
-            totalSamples = totalSamples,
+            autoBestTarget = nextAuto,
+            sampledSectorCount = updatedSectors.count { it.isSampled },
+            sampledVoxelCount = updatedVoxels.size,
+            totalSamples = if (reading.hasLiveMetrics) baseSamples + 1 else baseSamples,
             lastModemAgeMs = 0L,
+            lastMeta = updatedMeta,
+            towerChangedAlert = nextAlert,
+            snackbarMessage = if (shouldAutoReset) "New cell tower — scan auto-reset" else state.snackbarMessage,
           )
+        }
+
+        if (towerChangedDetected) {
+          SinfigLogger.warn(TraceCategory.TELEPHONY, "Tower/Location change detected", towerAlertText.orEmpty())
+          if (_uiState.value.preferences.autoResetOnTowerChange) {
+            viewModelScope.launch { scanCacheRepo.clearAll() }
+          }
+        }
+
+        if (upgradedPeak != null && previousPeak != null) {
+          val up = upgradedPeak!!
+          val old = previousPeak!!
+          SinfigLogger.info(
+            TraceCategory.PEAK,
+            "Auto-peak recalibrated",
+            "${up.azimuthDeg.roundToInt()}°/${up.pitchDeg.roundToInt()}° (${up.referenceRsrpDbm ?: "—"} dBm, SINR ${up.referenceSinrDb ?: "—"}) beat ${old.azimuthDeg.roundToInt()}°/${old.pitchDeg.roundToInt()}° (${old.referenceRsrpDbm ?: "—"} dBm)",
+          )
+          feedbackManager.pulsePeakUpgraded(
+            haptics = _uiState.value.preferences.hapticsEnabled,
+            audio = _uiState.value.preferences.audioTickEnabled,
+          )
+        }
+
+        if (reading.hasLiveMetrics) {
+          scheduleAutoSave()
         }
       }
     }
@@ -252,85 +486,52 @@ class SinfigViewModel(application: Application) : AndroidViewModel(application) 
   fun selectSim(subscriptionId: Int) {
     viewModelScope.launch {
       prefsRepo.setPreferredSubId(subscriptionId)
+      scanCacheRepo.clearAll()
     }
+    SinfigLogger.info(TraceCategory.TELEPHONY, "Switched active SIM", "subId=$subscriptionId")
     _uiState.update {
       it.copy(
         activeSubId = subscriptionId,
+        voxels = emptyMap(),
         sectors = SignalMath.emptySectors(),
         history = emptyList(),
-        autoPeakTarget = null,
-        lockedTarget = null,
+        autoBestTarget = null,
+        spotGuideTarget = null,
+        isGuidanceModeOpen = false,
         sampledSectorCount = 0,
+        sampledVoxelCount = 0,
         totalSamples = 0,
+        towerChangedAlert = null,
         snackbarMessage = "Switched active SIM & cleared scan",
       )
     }
     _subTrigger.update { (subscriptionId to it.second + 1) }
   }
 
-  fun lockBestTarget() {
+  /**
+   * Opens the dedicated Apple Find My full-screen precision guidance UI
+   * targeting the live auto-locked 3D best direction & elevation angle.
+   */
+  fun openGuideToBest() {
     val state = _uiState.value
-    val target = state.autoPeakTarget ?: if (state.signal.hasLiveMetrics) {
-      val az = state.orientation.azimuthDeg
-      LockTarget(
-        label = "Spot · ${az.toInt()}° ${SignalMath.cardinalLabel(az)}",
-        azimuthDeg = az,
-        pitchDeg = state.orientation.pitchDeg,
-        rollDeg = state.orientation.rollDeg,
-        referenceRsrpDbm = state.signal.rsrpDbm ?: state.signal.dbmFallback,
-        referenceSinrDb = state.signal.sinrDb,
-        referenceScore = state.signal.qualityScore,
-        bandLabel = state.signal.bandLabel,
-      )
-    } else null
-
-    if (target == null) {
+    if (state.autoBestTarget == null) {
       _uiState.update {
-        it.copy(snackbarMessage = "Sweep slowly to detect a signal peak first")
+        it.copy(snackbarMessage = "Move slightly to capture your first signal sample")
       }
       return
     }
-
-    feedbackManager.pulseLockAcquired(
-      haptics = state.preferences.hapticsEnabled,
-      audio = state.preferences.audioPingEnabled,
+    SinfigLogger.info(
+      TraceCategory.PEAK,
+      "Entered Find My guidance",
+      "target=${state.autoBestTarget.azimuthDeg.roundToInt()}°/${state.autoBestTarget.pitchDeg.roundToInt()}°",
     )
     _uiState.update {
       it.copy(
-        lockedTarget = target,
-        snackbarMessage = "Locked on ${target.azimuthDeg.toInt()}° ${SignalMath.cardinalLabel(target.azimuthDeg)} · Tilt ${target.pitchDeg.toInt()}°",
+        spotGuideTarget = null,
+        isGuidanceModeOpen = true,
+        currentDestination = AppDestination.FIND,
       )
     }
-  }
-
-  fun lockCurrentPose() {
-    val state = _uiState.value
-    val az = state.orientation.azimuthDeg
-    val target = LockTarget(
-      label = "Current · ${az.toInt()}° ${SignalMath.cardinalLabel(az)}",
-      azimuthDeg = az,
-      pitchDeg = state.orientation.pitchDeg,
-      rollDeg = state.orientation.rollDeg,
-      referenceRsrpDbm = state.signal.rsrpDbm ?: state.signal.dbmFallback,
-      referenceSinrDb = state.signal.sinrDb,
-      referenceScore = state.signal.qualityScore,
-      bandLabel = state.signal.bandLabel,
-    )
-    feedbackManager.pulseLockAcquired(
-      haptics = state.preferences.hapticsEnabled,
-      audio = state.preferences.audioPingEnabled,
-    )
-    _uiState.update {
-      it.copy(
-        lockedTarget = target,
-        snackbarMessage = "Locked current direction & angle",
-      )
-    }
-  }
-
-  fun unlockTarget() {
-    wasAlignedLocked = false
-    _uiState.update { it.copy(lockedTarget = null, isAlignedLocked = false) }
   }
 
   fun guideToSpot(spot: SavedSpot) {
@@ -343,30 +544,54 @@ class SinfigViewModel(application: Application) : AndroidViewModel(application) 
       referenceSinrDb = spot.sinrDb,
       referenceScore = spot.qualityScore,
       bandLabel = spot.bandLabel,
+      pci = spot.pci,
       fromSavedSpotId = spot.id,
+      isAutoBest = false,
     )
+    SinfigLogger.info(TraceCategory.PEAK, "Guiding to saved spot", "${spot.name} @ ${spot.azimuthDeg.roundToInt()}°/${spot.pitchDeg.roundToInt()}°")
     _uiState.update {
       it.copy(
-        lockedTarget = target,
+        spotGuideTarget = target,
+        isGuidanceModeOpen = true,
         currentDestination = AppDestination.FIND,
-        snackbarMessage = "Guiding to ${spot.name}",
       )
     }
   }
 
-  fun resetScan() {
-    wasAlignedLocked = false
+  fun closeGuidanceMode() {
     _uiState.update {
       it.copy(
+        isGuidanceModeOpen = false,
+        spotGuideTarget = null,
+      )
+    }
+  }
+
+  fun dismissTowerAlert() {
+    _uiState.update { it.copy(towerChangedAlert = null) }
+  }
+
+  fun resetScan() {
+    viewModelScope.launch {
+      scanCacheRepo.clearAll()
+    }
+    SinfigLogger.info(TraceCategory.STORAGE, "Scan manually reset")
+    _uiState.update {
+      it.copy(
+        voxels = emptyMap(),
         sectors = SignalMath.emptySectors(),
         history = emptyList(),
-        autoPeakTarget = null,
-        lockedTarget = null,
+        autoBestTarget = null,
+        spotGuideTarget = null,
+        isGuidanceModeOpen = false,
         isAlignedLocked = false,
         alignmentScore = 0f,
         sampledSectorCount = 0,
+        sampledVoxelCount = 0,
         totalSamples = 0,
-        snackbarMessage = "360° scan cleared",
+        restoredFromDisk = false,
+        towerChangedAlert = null,
+        snackbarMessage = "3D scan & cache cleared for new location",
       )
     }
   }
@@ -393,11 +618,12 @@ class SinfigViewModel(application: Application) : AndroidViewModel(application) 
       bandLabel = target?.bandLabel?.ifBlank { state.signal.bandLabel } ?: state.signal.bandLabel,
       networkKindLabel = state.signal.networkKind.label,
       operatorName = state.signal.operatorName,
-      pci = state.signal.pci,
+      pci = target?.pci ?: state.signal.pci,
       note = note.trim(),
     )
     viewModelScope.launch {
       spotRepo.saveSpot(spot)
+      SinfigLogger.info(TraceCategory.STORAGE, "Saved spot", "${spot.name} @ ${az.roundToInt()}°/${pitch.roundToInt()}°")
       _uiState.update {
         it.copy(
           showSaveSpotDialog = false,
@@ -411,9 +637,10 @@ class SinfigViewModel(application: Application) : AndroidViewModel(application) 
     viewModelScope.launch {
       spotRepo.deleteSpot(id)
       _uiState.update { state ->
-        val clearLock = state.lockedTarget?.fromSavedSpotId == id
+        val clearSpot = state.spotGuideTarget?.fromSavedSpotId == id
         state.copy(
-          lockedTarget = if (clearLock) null else state.lockedTarget,
+          spotGuideTarget = if (clearSpot) null else state.spotGuideTarget,
+          isGuidanceModeOpen = if (clearSpot) false else state.isGuidanceModeOpen,
           snackbarMessage = "Spot removed",
         )
       }
@@ -423,6 +650,7 @@ class SinfigViewModel(application: Application) : AndroidViewModel(application) 
   fun runSpeedProbe() {
     val state = _uiState.value
     if (state.probeResult.isRunning) return
+    SinfigLogger.info(TraceCategory.PROBE, "Speed probe started", "az=${state.orientation.azimuthDeg.roundToInt()}°, pitch=${state.orientation.pitchDeg.roundToInt()}°")
     _uiState.update {
       it.copy(probeResult = SpeedProbeResult(isRunning = true))
     }
@@ -437,6 +665,11 @@ class SinfigViewModel(application: Application) : AndroidViewModel(application) 
     }
   }
 
+  fun clearLogs() {
+    SinfigLogger.clear()
+    SinfigLogger.info(TraceCategory.SYSTEM, "Trace logs cleared")
+  }
+
   fun setShowCalibrateSheet(show: Boolean) {
     _uiState.update { it.copy(showCalibrateSheet = show) }
   }
@@ -449,8 +682,18 @@ class SinfigViewModel(application: Application) : AndroidViewModel(application) 
     viewModelScope.launch { prefsRepo.setHaptics(enabled) }
   }
 
-  fun setAudioPing(enabled: Boolean) {
-    viewModelScope.launch { prefsRepo.setAudioPing(enabled) }
+  fun setAudioTick(enabled: Boolean) {
+    viewModelScope.launch { prefsRepo.setAudioTick(enabled) }
+    SinfigLogger.info(TraceCategory.AUDIO, if (enabled) "Satellite tick sound ON" else "Satellite tick sound MUTED")
+  }
+
+  fun setTickSoundMode(mode: TickSoundMode) {
+    viewModelScope.launch { prefsRepo.setTickSoundMode(mode) }
+    SinfigLogger.info(TraceCategory.AUDIO, "Tick mode changed", mode.label)
+  }
+
+  fun setAutoResetOnTowerChange(enabled: Boolean) {
+    viewModelScope.launch { prefsRepo.setAutoResetOnTowerChange(enabled) }
   }
 
   fun setSmoothingAlpha(alpha: Float) {
@@ -468,6 +711,7 @@ class SinfigViewModel(application: Application) : AndroidViewModel(application) 
   override fun onCleared() {
     sensorJob?.cancel()
     signalJob?.cancel()
+    tickLoopJob?.cancel()
     super.onCleared()
   }
 }

@@ -3,7 +3,9 @@
     <string name="nav_find">Find</string>
     <string name="nav_analyze">Signal</string>
     <string name="nav_spots">Spots</string>
+    <string name="nav_logs">Logs</string>
     <string name="action_lock_best">Lock Best</string>
+    <string name="action_guide_to_best">Guide to Best</string>
     <string name="action_unlock">Unlock</string>
     <string name="action_save_spot">Save Spot</string>
     <string name="action_clear_scan">Reset Scan</string>

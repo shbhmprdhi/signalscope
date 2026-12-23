@@ -36,6 +36,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.core.math.SignalMath
+import com.example.ui.components.Elevation3DHeatmapChart
 import com.example.ui.components.PolarSignalChart
 import com.example.ui.components.SignalSparklineChart
 import com.example.ui.theme.SignalAmber
@@ -158,6 +159,49 @@ fun AnalyzeScreen(
             modifier = Modifier
               .fillMaxWidth()
               .padding(horizontal = 8.dp),
+          )
+        }
+      }
+    }
+
+    // True 3D Spherical Heatmap (Azimuth × Z-Axis Elevation)
+    item {
+      Surface(
+        shape = RoundedCornerShape(26.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        modifier = Modifier
+          .fillMaxWidth()
+          .widthIn(max = 600.dp),
+      ) {
+        Column(modifier = Modifier.padding(18.dp)) {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Column {
+              Text(
+                text = "3D Z-Axis Heatmap",
+                style = MaterialTheme.typography.titleLarge,
+              )
+              Text(
+                text = "Top = upright (+90°) · Mid = flat (0°) · Bottom = down (-90°)",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+            Text(
+              text = "${state.sampledVoxelCount}/${SignalMath.TOTAL_VOXELS}",
+              style = MaterialTheme.typography.labelMedium,
+              color = MaterialTheme.colorScheme.primary,
+            )
+          }
+          Spacer(modifier = Modifier.height(12.dp))
+          Elevation3DHeatmapChart(
+            voxels = state.voxels,
+            currentAzimuthDeg = state.orientation.azimuthDeg,
+            currentPitchDeg = state.orientation.pitchDeg,
+            target = state.activeTarget,
           )
         }
       }
@@ -354,6 +398,8 @@ fun AnalyzeScreen(
           DiagnosticRow("Modem Update Source", s.sourceTag)
           DiagnosticRow("Sample Age", if (s.timestampMs > 0L) "${(state.lastModemAgeMs / 1000f).format1()}s ago" else "—")
           DiagnosticRow("Compass Sensor", "${state.orientation.sensorSource} (${state.orientation.accuracy.label})")
+          DiagnosticRow("Z-Axis Frame", if (state.orientation.usedUprightRemap) "Upright Remap (>56°)" else "Planar Horizontal")
+          DiagnosticRow("3D Cells Mapped", "${state.sampledVoxelCount}/${SignalMath.TOTAL_VOXELS}")
           DiagnosticRow("Pitch / Roll", "${state.orientation.pitchDeg.roundToInt()}° / ${state.orientation.rollDeg.roundToInt()}°")
         }
       }

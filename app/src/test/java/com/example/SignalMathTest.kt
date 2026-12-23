@@ -71,4 +71,45 @@ class SignalMathTest {
     assertEquals("n28 (700 MHz)", SignalMath.nrBandFromArfcn(154590))
     assertEquals("B40 (2300 MHz)", SignalMath.lteBandFromEarfcn(38950))
   }
+
+  @Test
+  fun voxel3D_separatesElevationAtSameHeadingAndAutoUpgrades() {
+    val flatWeak = SignalReading(
+      networkKind = NetworkKind.NR_SA,
+      rsrpDbm = -102,
+      sinrDb = 2,
+      rsrqDb = -13,
+      qualityScore = SignalMath.computeQualityScore(-102, 2, -13),
+      bandLabel = "n78 (3.5 GHz)",
+      timestampMs = 10L,
+    )
+    val uprightStrong = SignalReading(
+      networkKind = NetworkKind.NR_SA,
+      rsrpDbm = -74,
+      sinrDb = 23,
+      rsrqDb = -6,
+      qualityScore = SignalMath.computeQualityScore(-74, 23, -6),
+      bandLabel = "n78 (3.5 GHz)",
+      timestampMs = 20L,
+    )
+
+    var voxels = SignalMath.recordIntoVoxel(emptyMap(), 120f, 4f, 0f, flatWeak).first
+    val firstPeak = SignalMath.findBestPeakFromVoxels(voxels)
+    assertNotNull(firstPeak)
+
+    // Same azimuth (120°), completely different Z-axis elevation (+78° upright)
+    voxels = SignalMath.recordIntoVoxel(voxels, 120f, 78f, -2f, uprightStrong).first
+    assertEquals("Flat and upright should occupy separate 3D voxels", 2, voxels.size)
+
+    val upgradedPeak = SignalMath.findBestPeakFromVoxels(voxels)
+    assertNotNull(upgradedPeak)
+    assertTrue("Auto-peak should upgrade to upright pose", upgradedPeak!!.pitchDeg > 60f)
+    assertTrue(
+      "Hysteresis should approve genuine higher score upgrade",
+      SignalMath.shouldUpgradeAutoPeak(firstPeak, upgradedPeak),
+    )
+
+    val sectors = SignalMath.projectVoxelsToSectors(voxels)
+    assertEquals(2, sectors.count { it.isSampled })
+  }
 }

@@ -47,6 +47,7 @@ import com.example.R
 import com.example.core.math.SignalMath
 import com.example.core.model.SavedSpot
 import com.example.core.model.ThemePreference
+import com.example.core.model.TickSoundMode
 import com.example.ui.components.MiniCompassBadge
 import com.example.ui.viewmodel.SinfigUiState
 import kotlin.math.roundToInt
@@ -61,6 +62,8 @@ fun SpotsScreen(
   onOpenAppSettings: () -> Unit,
   onToggleHaptics: (Boolean) -> Unit,
   onToggleAudio: (Boolean) -> Unit,
+  onTickModeChange: (TickSoundMode) -> Unit,
+  onToggleAutoResetTower: (Boolean) -> Unit,
   onSmoothingChange: (Float) -> Unit,
   onToleranceChange: (Float) -> Unit,
   onThemeChange: (ThemePreference) -> Unit,
@@ -181,18 +184,39 @@ fun SpotsScreen(
 
           SwitchRow(
             title = "Lock Haptics",
-            subtitle = "Crisp pulse ticks across sectors & heavy click on peak lock",
+            subtitle = "Crisp pulse ticks speeding up as you near the 3D peak",
             checked = state.preferences.hapticsEnabled,
             onCheckedChange = onToggleHaptics,
             testTag = "toggle_haptics",
           )
           HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
           SwitchRow(
-            title = "Audio Lock Chime",
-            subtitle = "Subtle ping when entering the peak direction & tilt cone",
-            checked = state.preferences.audioPingEnabled,
+            title = "Satellite Tick Sound",
+            subtitle = "Rising tick-tick pitch & cadence like a dish finder",
+            checked = state.preferences.audioTickEnabled,
             onCheckedChange = onToggleAudio,
             testTag = "toggle_audio",
+          )
+          Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("Sound & Haptic Mode", style = MaterialTheme.typography.titleMedium)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+              TickSoundMode.entries.forEach { mode ->
+                FilterChip(
+                  selected = state.preferences.tickSoundMode == mode,
+                  onClick = { onTickModeChange(mode) },
+                  label = { Text(mode.label) },
+                  modifier = Modifier.testTag("tick_mode_${mode.name.lowercase()}"),
+                )
+              }
+            }
+          }
+          HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+          SwitchRow(
+            title = "Auto-Reset on New Tower",
+            subtitle = "Automatically clear cached 3D scan when serving cell/TAC changes",
+            checked = state.preferences.autoResetOnTowerChange,
+            onCheckedChange = onToggleAutoResetTower,
+            testTag = "toggle_auto_reset",
           )
           HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 

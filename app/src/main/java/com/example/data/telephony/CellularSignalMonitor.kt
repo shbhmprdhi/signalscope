@@ -20,6 +20,8 @@ import android.telephony.TelephonyCallback
 import android.telephony.TelephonyDisplayInfo
 import android.telephony.TelephonyManager
 import androidx.core.content.ContextCompat
+import com.example.core.logging.SinfigLogger
+import com.example.core.logging.TraceCategory
 import com.example.core.math.SignalMath
 import com.example.core.model.NetworkKind
 import com.example.core.model.SignalReading
@@ -85,6 +87,15 @@ class CellularSignalMonitor(private val context: Context) {
     var latestOverrideNetworkType = TelephonyDisplayInfo.OVERRIDE_NETWORK_TYPE_NONE
     var latestSignalStrength: SignalStrength? = null
     var latestCellInfo: List<CellInfo> = emptyList()
+    var lastTraceMs = 0L
+    var lastLoggedKey = ""
+    var lastPollErrorLogged = -1
+
+    SinfigLogger.info(
+      TraceCategory.TELEPHONY,
+      "Signal monitor started",
+      "subId=${subscriptionId ?: "default"}, fineLoc=${hasLocationPermission()}, phoneState=${hasPhoneStatePermission()}, api=${Build.VERSION.SDK_INT}",
+    )
 
     fun buildAndEmit(sourceTag: String) {
       val reading = parseReading(
@@ -94,10 +105,20 @@ class CellularSignalMonitor(private val context: Context) {
         overrideNetworkType = latestOverrideNetworkType,
         sourceTag = sourceTag,
       )
+      val now = System.currentTimeMillis()
+      val stateKey = "${reading.networkKind.name}:${reading.rsrpDbm}:${reading.sinrDb}:${reading.pci}:${reading.bandLabel}"
+      if (stateKey != lastLoggedKey && (now - lastTraceMs >= 900L || reading.pci != null && lastLoggedKey.isEmpty())) {
+        lastLoggedKey = stateKey
+        lastTraceMs = now
+        SinfigLogger.info(
+          TraceCategory.TELEPHONY,
+          "${reading.networkKind.label} via $sourceTag",
+          "rsrp=${reading.rsrpDbm ?: reading.dbmFallback ?: "—"}dBm, sinr=${reading.sinrDb ?: "—"}dB, rsrq=${reading.rsrqDb ?: "—"}dB, band=${reading.bandLabel.ifBlank { "—" }}, pci=${reading.pci ?: "—"}, score=${reading.qualityScore.toInt()}",
+        )
+      }
       trySend(reading)
     }
 
-    // Request an initial modem snapshot if permitted
     fun triggerCellInfoRefresh() {
       if (!hasLocationPermission()) return
       try {
@@ -107,11 +128,19 @@ class CellularSignalMonitor(private val context: Context) {
             object : TelephonyManager.CellInfoCallback() {
               override fun onCellInfo(cellInfo: MutableList<CellInfo>) {
                 latestCellInfo = cellInfo
+                lastPollErrorLogged = -1
                 buildAndEmit("CellInfo")
               }
 
               override fun onError(errorCode: Int, detail: Throwable?) {
-                // Keep emitting from SignalStrength callback even if cellInfo throttled
+                if (lastPollErrorLogged != errorCode) {
+                  lastPollErrorLogged = errorCode
+                  SinfigLogger.warn(
+                    TraceCategory.TELEPHONY,
+                    "requestCellInfoUpdate error",
+                    "code=$errorCode, msg=${detail?.message ?: "throttled/unavailable"}",
+                  )
+                }
                 try {
                   latestCellInfo = tm.allCellInfo.orEmpty()
                 } catch (_: SecurityException) {
@@ -124,12 +153,13 @@ class CellularSignalMonitor(private val context: Context) {
           latestCellInfo = tm.allCellInfo.orEmpty()
           buildAndEmit("AllCellInfo")
         }
-      } catch (_: SecurityException) {
-      } catch (_: IllegalStateException) {
+      } catch (e: SecurityException) {
+        SinfigLogger.warn(TraceCategory.TELEPHONY, "CellInfo SecurityException", e.message.orEmpty())
+      } catch (e: IllegalStateException) {
+        SinfigLogger.warn(TraceCategory.TELEPHONY, "CellInfo IllegalState", e.message.orEmpty())
       }
     }
 
-    // Initial synchronous seed from cached modem values (if any)
     try {
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
         latestSignalStrength = tm.signalStrength
@@ -162,14 +192,19 @@ class CellularSignalMonitor(private val context: Context) {
 
         override fun onDisplayInfoChanged(telephonyDisplayInfo: TelephonyDisplayInfo) {
           latestOverrideNetworkType = telephonyDisplayInfo.overrideNetworkType
+          SinfigLogger.info(
+            TraceCategory.TELEPHONY,
+            "DisplayInfo changed",
+            "overrideType=${telephonyDisplayInfo.overrideNetworkType}",
+          )
           buildAndEmit("DisplayInfo")
         }
       }
       try {
         tm.registerTelephonyCallback(mainExecutor, callback)
         callbackRef = callback
-      } catch (_: SecurityException) {
-        // Fallback when READ_PHONE_STATE is missing: SignalStrengthsListener & CellInfoListener don't always require it
+      } catch (se: SecurityException) {
+        SinfigLogger.warn(TraceCategory.TELEPHONY, "Full TelephonyCallback denied, using basic listener", se.message.orEmpty())
         val basicCallback = object :
           TelephonyCallback(),
           TelephonyCallback.SignalStrengthsListener {
@@ -212,7 +247,6 @@ class CellularSignalMonitor(private val context: Context) {
       }
     }
 
-    // Active modem polling loop every 1.6s — keeps Android 16 modem metrics crisp while sweeping 360°
     val pollJob = launch {
       while (isActive) {
         triggerCellInfoRefresh()
@@ -245,7 +279,6 @@ class CellularSignalMonitor(private val context: Context) {
     val operator = runCatching { tm.networkOperatorName.orEmpty() }.getOrDefault("")
       .ifBlank { runCatching { tm.simOperatorName.orEmpty() }.getOrDefault("") }
 
-    // 1. Prefer registered 5G NR CellInfoNr (gives exact SS-RSRP, SS-RSRQ, SS-SINR, NRARFCN, PCI, NCI)
     val nrCell = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
       cellInfoList.filterIsInstance<CellInfoNr>().firstOrNull { it.isRegistered }
         ?: cellInfoList.filterIsInstance<CellInfoNr>().firstOrNull()
@@ -253,7 +286,6 @@ class CellularSignalMonitor(private val context: Context) {
 
     val lteCell = cellInfoList.filterIsInstance<CellInfoLte>().firstOrNull { it.isRegistered }
 
-    // 2. Also inspect SignalStrength.cellSignalStrengths (updates fastest during movement!)
     val nrStrengthFromCallback = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
       signalStrength?.cellSignalStrengths?.filterIsInstance<CellSignalStrengthNr>()?.firstOrNull()
     } else null
@@ -265,7 +297,7 @@ class CellularSignalMonitor(private val context: Context) {
     val hasNrFromDisplay = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && (
       overrideNetworkType == TelephonyDisplayInfo.OVERRIDE_NETWORK_TYPE_NR_NSA ||
         overrideNetworkType == TelephonyDisplayInfo.OVERRIDE_NETWORK_TYPE_NR_ADVANCED ||
-        overrideNetworkType == 4 // OVERRIDE_NETWORK_TYPE_NR_NSA_MMWAVE
+        overrideNetworkType == 4
       )
 
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && (nrCell != null || nrStrengthFromCallback != null)) {
@@ -369,7 +401,6 @@ class CellularSignalMonitor(private val context: Context) {
       )
     }
 
-    // Fallback for any other radio type (3G/2G) or unavailable signal
     val genericStrength: CellSignalStrength? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
       signalStrength?.cellSignalStrengths?.firstOrNull()
     } else null
