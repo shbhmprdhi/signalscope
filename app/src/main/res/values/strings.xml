@@ -1,0 +1,26 @@
+<resources>
+    <string name="app_name">Sinfig</string>
+    <string name="nav_find">Find</string>
+    <string name="nav_analyze">Signal</string>
+    <string name="nav_spots">Spots</string>
+    <string name="action_lock_best">Lock Best</string>
+    <string name="action_unlock">Unlock</string>
+    <string name="action_save_spot">Save Spot</string>
+    <string name="action_clear_scan">Reset Scan</string>
+    <string name="action_guide_me">Guide Me</string>
+    <string name="action_grant_permissions">Enable Sensors &amp; Signal</string>
+    <string name="action_open_settings">Open Settings</string>
+    <string name="action_run_probe">Run Speed Check</string>
+    <string name="permission_title">Precision Signal Access</string>
+    <string name="permission_body">Sinfig needs Location to read 5G NR cell towers, RSRP, SINR, and band details from your modem, plus Phone State to select your active data SIM. All data stays strictly on your phone.</string>
+    <string name="no_signal_title">Waiting for cellular signal</string>
+    <string name="no_signal_body">Insert an active SIM and disable Airplane Mode to map real 5G/LTE signal strength across 360 degrees.</string>
+    <string name="empty_spots_title">No saved spots yet</string>
+    <string name="empty_spots_body">Sweep slowly in a full circle, lock onto the strongest peak, and tap Save Spot to remember the exact direction and tilt angle.</string>
+    <string name="compass_calibrate_title">Calibrate Compass</string>
+    <string name="compass_calibrate_body">Move your phone in a slow figure-8 pattern a few times, away from magnets or metal desks, for sub-degree heading accuracy.</string>
+    <string name="cd_radar_dome">360 degree precision signal finder radar compass</string>
+    <string name="cd_polar_chart">360 degree polar signal pattern chart</string>
+    <string name="cd_sparkline_chart">Recent signal strength history chart</string>
+    <string name="cd_mini_compass">Saved spot bearing compass</string>
+</resources>

@@ -1,0 +1,6 @@
+{
+  "name": "Sinfig",
+  "description": "Precision 360-degree cellular 5G signal direction and angle finder with live compass heatmap, tilt alignment, and local spot logging.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
